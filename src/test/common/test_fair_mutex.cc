@@ -4,6 +4,7 @@
 #include <mutex>
 #include <numeric>
 #include <future>
+#include <thread>
 #include <gtest/gtest.h>
 #include "common/fair_mutex.h"
 
@@ -21,6 +22,25 @@ TEST(FairMutex, simple)
     std::unique_lock lock{mutex};
     ASSERT_TRUE(mutex.is_locked());
   }
+  ASSERT_FALSE(mutex.is_locked());
+}
+
+TEST(FairMutex, has_waiters)
+{
+  ceph::fair_mutex mutex{"fair::has_waiters"};
+  ASSERT_FALSE(mutex.has_waiters());
+  mutex.lock();
+  // the owner alone is not a waiter
+  ASSERT_FALSE(mutex.has_waiters());
+  auto waiter = std::async(std::launch::async, [&mutex] {
+    std::unique_lock lock{mutex};
+  });
+  while (!mutex.has_waiters()) {
+    std::this_thread::yield();
+  }
+  mutex.unlock();
+  waiter.get();
+  ASSERT_FALSE(mutex.has_waiters());
   ASSERT_FALSE(mutex.is_locked());
 }
 

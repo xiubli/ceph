@@ -78,6 +78,14 @@ public:
     return next_id != unblock_id;
   }
 
+  /// whether a thread other than the owner is blocked in lock(); only a
+  /// hint, it can change as soon as this returns
+  bool has_waiters() const
+  {
+    std::lock_guard lock(mutex);
+    return next_id - unblock_id > 1;
+  }
+
   /**
    * Enable or disable wait/hold time accounting.
    *
@@ -137,7 +145,7 @@ private:
   unsigned next_id = 0;
   unsigned unblock_id = 0;
   ceph::condition_variable cond;
-  ceph::mutex mutex;
+  mutable ceph::mutex mutex;
   std::atomic<bool> track_stats = false;
   /* `locked_at` is only ever read or written with `mutex` held; it is left at
    * zero when tracking is off, which is also how unlock() knows whether the
