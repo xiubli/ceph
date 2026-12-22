@@ -110,6 +110,9 @@ public:
   static bool check_ios_in_flight(ceph::coarse_mono_time cutoff,
 				  std::string& slow_count,
 				  ceph::coarse_mono_time& oldest);
+protected:
+  // complete() for a caller that already holds mds_lock
+  void complete_locked(int r);
 private:
   ceph::coarse_mono_time created_at;
   elist<MDSIOContextBase*>::item list_item;
@@ -129,7 +132,12 @@ protected:
 public:
   MDSLogContextBase() = default;
   void complete(int r) final;
+  // complete(0) in two steps, for MDLog's batched journal completions:
+  // prepare_batched() without mds_lock, then complete_batched() with it
+  void prepare_batched();
+  void complete_batched();
   void set_write_pos(uint64_t wp) { write_pos = wp; }
+  uint64_t get_write_pos() const { return write_pos; }
   virtual void pre_finish(int r) {}
   void print(std::ostream& out) const override {
     out << "log_event(" << write_pos << ")";

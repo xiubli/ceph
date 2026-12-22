@@ -54,6 +54,7 @@ enum {
 #include "LogSegmentRef.h"
 
 #include <atomic>
+#include <deque>
 #include <list>
 #include <map>
 #include <set>
@@ -261,6 +262,23 @@ protected:
   }
 
   void _submit_thread();
+
+  // Journal completions of submitted events, in journal order.  The
+  // Journaler is given a token per event; the first token to run takes
+  // mds_lock once and completes every event the journal reports safe.
+  struct SafeWaiter {
+    uint64_t id;
+    uint64_t pos;
+    MDSLogContextBase *fin;
+  };
+  class C_MDL_SafeToken;
+  Context *queue_safe_waiter(MDSLogContextBase *fin);
+  void finish_safe_waiters(Journaler *j, uint64_t id, uint64_t pos, int r);
+  ceph::mutex safe_waiters_lock = ceph::make_mutex("MDLog::safe_waiters_lock");
+  std::deque<SafeWaiter> safe_waiters;     // under safe_waiters_lock
+  uint64_t last_safe_waiter_id = 0;       // under safe_waiters_lock
+  std::atomic<uint64_t> safe_batch = 32;  // mds_log_safe_batch
+  std::atomic<bool> safe_batch_yield = true;  // mds_log_safe_batch_yield
 
   LogSegmentRef const& get_oldest_segment() {
     return segments.begin()->second;

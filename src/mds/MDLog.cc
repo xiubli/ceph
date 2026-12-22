@@ -57,6 +57,8 @@ MDLog::MDLog(MDSRank* m)
   event_large_threshold = g_conf().get_val<uint64_t>("mds_log_event_large_threshold");
   events_per_segment = g_conf().get_val<uint64_t>("mds_log_events_per_segment");
   pause = g_conf().get_val<bool>("mds_log_pause");
+  safe_batch = g_conf().get_val<uint64_t>("mds_log_safe_batch");
+  safe_batch_yield = g_conf().get_val<bool>("mds_log_safe_batch_yield");
   max_segments = g_conf().get_val<uint64_t>("mds_log_max_segments");
   max_events = g_conf().get_val<int64_t>("mds_log_max_events");
   skip_corrupt_events = g_conf().get_val<bool>("mds_log_skip_corrupt_events");
@@ -505,6 +507,99 @@ public:
   }
 };
 
+class MDLog::C_MDL_SafeToken : public Context {
+  MDLog *mdlog;
+  Journaler *journaler;
+  uint64_t id;
+  uint64_t pos;
+public:
+  C_MDL_SafeToken(MDLog *m, Journaler *j, uint64_t i, uint64_t p)
+    : mdlog(m), journaler(j), id(i), pos(p) {}
+  void finish(int r) override {
+    mdlog->finish_safe_waiters(journaler, id, pos, r);
+  }
+};
+
+Context *MDLog::queue_safe_waiter(MDSLogContextBase *fin)
+{
+  std::lock_guard l(safe_waiters_lock);
+  uint64_t id = ++last_safe_waiter_id;
+  uint64_t pos = fin->get_write_pos();
+  ceph_assert(safe_waiters.empty() || safe_waiters.back().pos <= pos);
+  safe_waiters.push_back({id, pos, fin});
+  return new C_MDL_SafeToken(this, journaler, id, pos);
+}
+
+/*
+ * Run by the MDS finisher for each token, in journal order.  The Journaler
+ * queues the tokens of all events made safe by one write back to back, so
+ * the first of them completes every event up to the journal's safe
+ * position under one mds_lock hold (at most mds_log_safe_batch at a time),
+ * and the others find their event done.  Events are never completed before
+ * the journal reports them safe, and always in journal order.
+ */
+void MDLog::finish_safe_waiters(Journaler *j, uint64_t id, uint64_t pos, int r)
+{
+  if (r != 0 || mds->is_daemon_stopping()) {
+    // journal shutdown or error: complete this event alone, as before
+    MDSLogContextBase *fin = nullptr;
+    {
+      std::lock_guard l(safe_waiters_lock);
+      auto it = std::find_if(safe_waiters.begin(), safe_waiters.end(),
+                             [id](const SafeWaiter& w) { return w.id == id; });
+      if (it != safe_waiters.end()) {
+        fin = it->fin;
+        safe_waiters.erase(it);
+      }
+    }
+    if (fin)
+      fin->complete(r);
+    return;
+  }
+
+  {
+    // ids grow along the queue: if the front is past ours, an earlier
+    // token already completed this event; skip Journaler::lock
+    std::lock_guard l(safe_waiters_lock);
+    if (safe_waiters.empty() || safe_waiters.front().id > id)
+      return;
+  }
+  // the Journaler completes a token with r == 0 only once pos is safe
+  const uint64_t upto = j->get_write_safe_pos();
+  ceph_assert(pos <= upto);
+  while (true) {
+    std::vector<MDSLogContextBase*> batch;
+    {
+      const uint64_t max = safe_batch.load();  // mds_log_safe_batch has min 1
+      std::lock_guard l(safe_waiters_lock);
+      while (!safe_waiters.empty() && batch.size() < max &&
+             safe_waiters.front().pos <= upto) {
+        batch.push_back(safe_waiters.front().fin);
+        safe_waiters.pop_front();
+      }
+    }
+    if (batch.empty())
+      return;
+    for (auto fin : batch)
+      fin->prepare_batched();
+    {
+      const bool yield = safe_batch_yield.load();
+      std::unique_lock l(mds->mds_lock);
+      for (size_t i = 0; i < batch.size(); ++i) {
+        batch[i]->complete_batched();
+        // Let a thread waiting for mds_lock (a dispatched request) in at
+        // once, so it waits for one completion as it did before; while
+        // nobody waits, go on without handing the lock over.  The fair
+        // mds_lock queues us behind it.
+        if (yield && i + 1 < batch.size() && mds->mds_lock.has_waiters()) {
+          l.unlock();
+          l.lock();
+        }
+      }
+    }
+  }
+}
+
 void MDLog::_submit_thread()
 {
   dout(10) << "_submit_thread start" << dendl;
@@ -589,7 +684,7 @@ void MDLog::_submit_thread()
 	  fin = new C_MDL_Flushed(this, new_write_pos);
         }
 
-        journaler->wait_for_flush(fin);
+        journaler->wait_for_flush(queue_safe_waiter(fin));
 
         if (data.flush)
 	  journaler->flush();
@@ -604,7 +699,7 @@ void MDLog::_submit_thread()
 	  ceph_assert(fin);
 	  C_MDL_Flushed *fin2 = new C_MDL_Flushed(this, fin);
 	  fin2->set_write_pos(journaler->get_write_pos());
-	  journaler->wait_for_flush(fin2);
+	  journaler->wait_for_flush(queue_safe_waiter(fin2));
         }
         if (data.flush)
 	  journaler->flush();
@@ -1738,6 +1833,12 @@ void MDLog::handle_conf_change(const std::set<std::string>& changed, const MDSMa
   }
   if (changed.count("mds_log_max_segments")) {
     max_segments = g_conf().get_val<uint64_t>("mds_log_max_segments");
+  }
+  if (changed.count("mds_log_safe_batch")) {
+    safe_batch = g_conf().get_val<uint64_t>("mds_log_safe_batch");
+  }
+  if (changed.count("mds_log_safe_batch_yield")) {
+    safe_batch_yield = g_conf().get_val<bool>("mds_log_safe_batch_yield");
   }
   if (changed.count("mds_log_pause")) {
     pause = g_conf().get_val<bool>("mds_log_pause");

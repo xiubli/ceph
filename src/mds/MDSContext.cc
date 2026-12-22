@@ -101,6 +101,13 @@ void MDSIOContextBase::complete(int r) {
   // lock here when MDSContext::complete would otherwise assume the lock is
   // already acquired.
   std::lock_guard l(mds->mds_lock);
+  complete_locked(r);
+}
+
+void MDSIOContextBase::complete_locked(int r) {
+  MDSRank *mds = get_mds();
+  ceph_assert(mds != NULL);
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
 
   /* Journal and object IO completions are the one large consumer of mds_lock
    * that message dispatch does not account for; without this the phase totals
@@ -131,6 +138,19 @@ void MDSLogContextBase::complete(int r) {
   // MDSIOContext::complete() free this
   MDSIOContextBase::complete(r);
   // safe_pos must be updated after MDSIOContext::complete() call
+  mdlog->set_safe_pos(safe_pos);
+}
+
+void MDSLogContextBase::prepare_batched() {
+  dout(10) << "MDSIOContextBase::complete: " << typeid(*this).name() << dendl;
+  pre_finish(0);
+}
+
+void MDSLogContextBase::complete_batched() {
+  MDLog *mdlog = get_mds()->mdlog;
+  uint64_t safe_pos = write_pos;
+  // frees this
+  MDSIOContextBase::complete_locked(0);
   mdlog->set_safe_pos(safe_pos);
 }
 

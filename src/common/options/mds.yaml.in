@@ -579,6 +579,37 @@ options:
   default: false
   services:
   - mds
+- name: mds_log_safe_batch
+  type: uint
+  level: dev
+  desc: Maximum number of journal completions run under one mds_lock hold
+  long_desc: When the journal reports a range of events safe, their
+    completions are run in order with mds_lock taken once for up to this
+    many of them, instead of once per event.  Set it to 1 to take mds_lock
+    for every completion.
+  default: 32
+  min: 1
+  services:
+  - mds
+  flags:
+  - runtime
+- name: mds_log_safe_batch_yield
+  type: bool
+  level: dev
+  desc: Let waiting threads take mds_lock between batched journal completions
+  long_desc: While the batched journal completions run under mds_lock,
+    step aside after each one when another thread waits for the lock, so
+    that no request waits longer than it did for one completion.  With it
+    off a whole batch (mds_log_safe_batch) runs under one hold, which
+    gives more write throughput under a saturating load at the cost of
+    higher tail latency for the requests that wait meanwhile.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_log_safe_batch
 - name: mds_log_event_large_threshold
   type: uint
   level: advanced
