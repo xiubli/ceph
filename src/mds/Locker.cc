@@ -3345,6 +3345,17 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
     }
   }
 
+  // Nobody holds caps any more and all there is to do is to remove the
+  // writeable range of the client that released the last one.  Clients
+  // release the caps of closed files in bulk; journal the removals together.
+  if (!update_size && !force_wrlock && !in->is_any_caps() &&
+      latest->client_ranges.size() == 1 && range_trim_batch > 0 &&
+      in->last == CEPH_NOSNAP && !in->is_quiesced() &&
+      in->filelock.is_stable() && mds->is_active()) {
+    queue_client_range_trim(in, latest->client_ranges.begin()->first);
+    return true;
+  }
+
   MutationRef mut(new MutationImpl());
   mut->ls = mds->mdlog->get_current_segment();
     
